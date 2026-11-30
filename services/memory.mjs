@@ -5,22 +5,7 @@ import { randomUUID } from 'node:crypto';
 const dataDir = path.resolve('data');
 const memoryFile = path.join(dataDir, 'memory.json');
 
-const initialMemory = [
-  {
-    id: 'mem-1',
-    content: 'User prefers concise, source-grounded answers with focus on AI/ML architectures and systems.',
-    category: 'preference',
-    tags: ['ai', 'concise', 'architecture'],
-    createdAt: new Date().toISOString(),
-  },
-  {
-    id: 'mem-2',
-    content: 'Active project: Developing PRIJ as a voice-first personal AI intelligence assistant.',
-    category: 'project',
-    tags: ['prij', 'voice', 'assistant'],
-    createdAt: new Date().toISOString(),
-  },
-];
+const initialMemory = [];
 
 async function ensureDataFile() {
   try {
