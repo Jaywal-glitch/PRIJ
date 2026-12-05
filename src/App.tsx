@@ -392,6 +392,7 @@ function App() {
         await voice.speak(data.briefing, true);
       } else {
         voice.setStatus('IDLE');
+        voice.resumeWakeListening();
       }
     } catch (err) {
       setIsBriefingLoading(false);

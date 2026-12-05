@@ -58,10 +58,25 @@ export function useVoiceState({ onCommand, onAudioElement }: UseVoiceStateOption
   const shouldListenRef = useRef(false);
   const wakePausedRef = useRef(false);
   const intentionalStopRef = useRef(false);
+  const commandCaptureRef = useRef(false);
+  const commandFinalizedRef = useRef(false);
+  const commandHasSpeechRef = useRef(false);
+  const commandSegmentsRef = useRef<Map<number, string>>(new Map());
+  const interimSegmentsRef = useRef<Map<number, string>>(new Map());
+  const lastActivityTextRef = useRef('');
+  const commandSilenceTimerRef = useRef<number | null>(null);
+  const commandNoSpeechTimerRef = useRef<number | null>(null);
+  const commandMaxDurationTimerRef = useRef<number | null>(null);
   const restartTimerRef = useRef<number | null>(null);
   const startRecognitionRef = useRef<() => void>(() => undefined);
+  const startCommandCaptureRef = useRef<() => void>(() => undefined);
+  const stopRecognitionRef = useRef<(abort?: boolean) => void>(() => undefined);
+  const recognitionEndPromiseRef = useRef<Promise<void> | null>(null);
+  const resolveRecognitionEndRef = useRef<(() => void) | null>(null);
   const currentModeRef = useRef<VoiceInputMode>(voiceInputMode);
   const selectedModeRef = useRef<VoiceInputMode>(voiceInputMode);
+  const speakingRef = useRef(false);
+  const awaitingCommandRef = useRef(false);
 
   const isMutedRef = useRef(isMuted);
   isMutedRef.current = isMuted;
@@ -77,7 +92,6 @@ export function useVoiceState({ onCommand, onAudioElement }: UseVoiceStateOption
 
   const selectVoiceInputMode = useCallback((mode: VoiceInputMode) => {
     selectedModeRef.current = mode;
-    currentModeRef.current = mode;
     setVoiceInputMode(mode);
   }, []);
 
@@ -86,6 +100,7 @@ export function useVoiceState({ onCommand, onAudioElement }: UseVoiceStateOption
   const activeSpeechCancelRef = useRef<(() => void) | null>(null);
   const speechGenerationRef = useRef(0);
   const speechQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingSpeechCountRef = useRef(0);
   const activeSpeechAbortRef = useRef<AbortController | null>(null);
   const speakRef = useRef<(text: string, force?: boolean) => Promise<void>>(() => Promise.resolve());
 
@@ -159,12 +174,93 @@ export function useVoiceState({ onCommand, onAudioElement }: UseVoiceStateOption
       recognitionStartingRef.current = false;
       recognitionGenerationRef.current += 1;
       if (restartTimerRef.current !== null) window.clearTimeout(restartTimerRef.current);
-      recognitionRef.current?.abort();
+      stopRecognitionRef.current(true);
       recognitionRef.current = null;
     };
   }, []);
 
+  const clearCommandTimers = useCallback(() => {
+    if (commandSilenceTimerRef.current !== null) window.clearTimeout(commandSilenceTimerRef.current);
+    if (commandNoSpeechTimerRef.current !== null) window.clearTimeout(commandNoSpeechTimerRef.current);
+    if (commandMaxDurationTimerRef.current !== null) window.clearTimeout(commandMaxDurationTimerRef.current);
+    commandSilenceTimerRef.current = null;
+    commandNoSpeechTimerRef.current = null;
+    commandMaxDurationTimerRef.current = null;
+  }, []);
+
+  const getCommandTranscript = useCallback(() => {
+    return Array.from(commandSegmentsRef.current.entries())
+      .sort(([left], [right]) => left - right)
+      .map(([, transcript]) => transcript)
+      .filter(Boolean)
+      .join(' ')
+      .trim();
+  }, []);
+
+  const finalizeCommand = useCallback((transcript: string) => {
+    const command = transcript.trim();
+    if (!command || commandFinalizedRef.current) return;
+
+    commandFinalizedRef.current = true;
+    commandCaptureRef.current = false;
+    clearCommandTimers();
+    if (currentModeRef.current === 'wake-word') {
+      shouldListenRef.current = true;
+      wakePausedRef.current = true;
+    } else {
+      shouldListenRef.current = false;
+      currentModeRef.current = selectedModeRef.current;
+    }
+    intentionalStopRef.current = true;
+    setStatus('THINKING');
+    onCommandRef.current(command);
+  }, [clearCommandTimers]);
+
+  const startCommandCapture = useCallback(() => {
+    if (!shouldListenRef.current || !voiceEnabledRef.current || speakingRef.current) return;
+    commandCaptureRef.current = true;
+    commandFinalizedRef.current = false;
+    commandHasSpeechRef.current = false;
+    commandSegmentsRef.current.clear();
+    interimSegmentsRef.current.clear();
+    lastActivityTextRef.current = '';
+    wakePausedRef.current = false;
+    intentionalStopRef.current = false;
+    clearCommandTimers();
+    startRecognitionRef.current();
+  }, [clearCommandTimers]);
+  startCommandCaptureRef.current = startCommandCapture;
+
+  const stopRecognition = useCallback((abort = false) => {
+    const recognition = recognitionRef.current;
+    if (!recognition) return;
+
+    intentionalStopRef.current = true;
+    try {
+      if (abort) recognition.abort();
+      else recognition.stop();
+    } catch (error) {
+      try {
+        if (abort) recognition.stop();
+        else recognition.abort();
+      } catch (fallbackError) {
+        const isInvalidState = (candidate: unknown) =>
+          typeof candidate === 'object' && candidate !== null &&
+          'name' in candidate && candidate.name === 'InvalidStateError';
+        if (isInvalidState(error) && isInvalidState(fallbackError)) {
+          recognition.onend?.();
+        } else {
+          setVoiceError('Voice recognition could not be stopped cleanly.');
+        }
+      }
+    }
+  }, []);
+  stopRecognitionRef.current = stopRecognition;
+
   const stopSpeaking = useCallback(() => {
+    speakingRef.current = false;
+    awaitingCommandRef.current = false;
+    pendingSpeechCountRef.current = 0;
     speechGenerationRef.current += 1;
     activeSpeechAbortRef.current?.abort();
     activeSpeechAbortRef.current = null;
@@ -187,7 +283,11 @@ export function useVoiceState({ onCommand, onAudioElement }: UseVoiceStateOption
     }
 
     setStatus('IDLE');
-    if (shouldListenRef.current && currentModeRef.current === 'wake-word') {
+    if (currentModeRef.current === 'wake-word' && selectedModeRef.current !== 'wake-word') {
+      shouldListenRef.current = false;
+      wakePausedRef.current = false;
+      currentModeRef.current = selectedModeRef.current;
+    } else if (shouldListenRef.current && currentModeRef.current === 'wake-word') {
       wakePausedRef.current = false;
       startRecognitionRef.current();
     }
@@ -201,28 +301,27 @@ export function useVoiceState({ onCommand, onAudioElement }: UseVoiceStateOption
       window.clearTimeout(restartTimerRef.current);
       restartTimerRef.current = null;
     }
-    if (recognitionRef.current) {
-      try {
-        recognitionRef.current.abort();
-      } catch {
-        setVoiceError('Voice recognition could not be stopped cleanly.');
-      }
-    }
+    clearCommandTimers();
+    commandCaptureRef.current = false;
+    awaitingCommandRef.current = false;
+    stopRecognitionRef.current(true);
     stopSpeaking();
-  }, [stopSpeaking]);
+  }, [clearCommandTimers, stopSpeaking]);
 
   useEffect(() => () => {
+    clearCommandTimers();
     speechGenerationRef.current += 1;
     activeSpeechAbortRef.current?.abort();
     activeSpeechCancelRef.current?.();
     activeAudioRef.current?.pause();
     if (activeBlobUrlRef.current) URL.revokeObjectURL(activeBlobUrlRef.current);
     if ('speechSynthesis' in window) window.speechSynthesis.cancel();
-  }, []);
+  }, [clearCommandTimers]);
 
   const startRecognition = useCallback(() => {
     const SpeechRecognition = recognitionCtorRef.current;
-    if (!shouldListenRef.current || wakePausedRef.current || !SpeechRecognition || recognitionActiveRef.current || recognitionStartingRef.current) return;
+    if (!shouldListenRef.current || wakePausedRef.current || speakingRef.current || !SpeechRecognition ||
+      recognitionActiveRef.current || recognitionStartingRef.current) return;
     if (restartTimerRef.current !== null) {
       window.clearTimeout(restartTimerRef.current);
       restartTimerRef.current = null;
@@ -232,26 +331,44 @@ export function useVoiceState({ onCommand, onAudioElement }: UseVoiceStateOption
     try {
       recognition = new SpeechRecognition();
       const generation = ++recognitionGenerationRef.current;
+      const isCommandCaptureSession = commandCaptureRef.current;
       recognitionRef.current = recognition;
       recognition.lang = 'en-GB';
-      recognition.continuous = false;
-      recognition.interimResults = false;
+      recognition.continuous = true;
+      recognition.interimResults = true;
       recognitionStartingRef.current = true;
       intentionalStopRef.current = false;
       processedGenerationRef.current = 0;
+      commandSegmentsRef.current.clear();
+      interimSegmentsRef.current.clear();
+      let resolveRecognitionEnded!: () => void;
+      recognitionEndPromiseRef.current = new Promise<void>((resolve) => {
+        resolveRecognitionEnded = resolve;
+      });
+      resolveRecognitionEndRef.current = resolveRecognitionEnded;
 
       const isCurrentSession = () => recognitionRef.current === recognition &&
         recognitionGenerationRef.current === generation;
-      const stopCurrentRecognition = () => {
-        try {
-          recognition.stop();
-        } catch {
-          try {
-            recognition.abort();
-          } catch {
-            setVoiceError('Voice recognition could not be stopped cleanly.');
-          }
-        }
+      const startCommandTimers = () => {
+        if (!commandCaptureRef.current) return;
+        commandNoSpeechTimerRef.current = window.setTimeout(() => {
+          if (!isCurrentSession() || commandHasSpeechRef.current) return;
+          intentionalStopRef.current = true;
+          stopRecognitionRef.current();
+        }, 8000);
+        commandMaxDurationTimerRef.current = window.setTimeout(() => {
+          if (!isCurrentSession()) return;
+          intentionalStopRef.current = true;
+          stopRecognitionRef.current();
+        }, 30000);
+      };
+      const resetSilenceTimer = () => {
+        if (commandSilenceTimerRef.current !== null) window.clearTimeout(commandSilenceTimerRef.current);
+        commandSilenceTimerRef.current = window.setTimeout(() => {
+          if (!isCurrentSession() || !commandHasSpeechRef.current) return;
+          intentionalStopRef.current = true;
+          stopRecognitionRef.current();
+        }, 2000);
       };
 
       recognition.onstart = () => {
@@ -260,59 +377,73 @@ export function useVoiceState({ onCommand, onAudioElement }: UseVoiceStateOption
         recognitionActiveRef.current = true;
         if (!shouldListenRef.current || wakePausedRef.current) {
           intentionalStopRef.current = true;
-          try {
-            recognition.abort();
-          } catch {
-            setVoiceError('Voice recognition could not be stopped cleanly.');
-            setStatus('ERROR');
-          }
+          stopRecognitionRef.current(true);
           return;
         }
         setStatus('LISTENING');
         setVoiceError('');
+        startCommandTimers();
       };
 
       recognition.onresult = (event: SpeechRecognitionEvent) => {
         if (!isCurrentSession() || !shouldListenRef.current || processedGenerationRef.current === generation) return;
         const results = Array.from(event.results || []);
-        const last = results[results.length - 1];
-        if (!last || last.isFinal === false) return;
-        const transcript = Array.from(last).map((item) => item.transcript).join(' ').trim();
-        if (!transcript) return;
-
-        const mode = currentModeRef.current;
-        if (mode === 'push-to-talk') {
-          processedGenerationRef.current = generation;
-          shouldListenRef.current = false;
-          intentionalStopRef.current = true;
-          stopCurrentRecognition();
-          currentModeRef.current = selectedModeRef.current;
-          setStatus('THINKING');
-          onCommandRef.current(transcript);
-          return;
-        }
-
-        if (!detectWakeWord(normalizeWakeTranscript(transcript))) return;
-        processedGenerationRef.current = generation;
-        wakePausedRef.current = true;
-        intentionalStopRef.current = true;
-        setStatus('WAKE_DETECTED');
-        stopCurrentRecognition();
-
-        const command = extractCommandFromWakeWord(transcript);
-        if (!command) {
-          if (autoSpeakRef.current && !isMutedRef.current) {
-            void speakRef.current('Yes?', true).catch(() => undefined);
+        interimSegmentsRef.current.clear();
+        let receivedNewFinalResult = false;
+        results.forEach((result, index) => {
+          const transcript = result[0]?.transcript?.trim() || '';
+          if (!transcript) return;
+          if (result.isFinal !== false) {
+            if (commandSegmentsRef.current.get(index) !== transcript) receivedNewFinalResult = true;
+            commandSegmentsRef.current.set(index, transcript);
           } else {
-            wakePausedRef.current = false;
-            intentionalStopRef.current = false;
+            interimSegmentsRef.current.set(index, transcript);
+          }
+        });
+
+        const transcript = getCommandTranscript();
+        const activityText = [
+          transcript,
+          ...Array.from(interimSegmentsRef.current.values()),
+        ].filter(Boolean).join(' ').trim();
+        if (commandCaptureRef.current) {
+          if (activityText && (activityText !== lastActivityTextRef.current || receivedNewFinalResult)) {
+            lastActivityTextRef.current = activityText;
+            commandHasSpeechRef.current = true;
+            if (commandNoSpeechTimerRef.current !== null) {
+              window.clearTimeout(commandNoSpeechTimerRef.current);
+              commandNoSpeechTimerRef.current = null;
+            }
+            resetSilenceTimer();
           }
           return;
         }
 
-        recoveryAttemptsRef.current = 0;
-        setStatus('COMMAND');
-        onCommandRef.current(command);
+        if (currentModeRef.current !== 'wake-word' || !transcript ||
+          !detectWakeWord(normalizeWakeTranscript(transcript))) return;
+        processedGenerationRef.current = generation;
+        wakePausedRef.current = true;
+        intentionalStopRef.current = true;
+        setStatus('WAKE_DETECTED');
+        const command = extractCommandFromWakeWord(transcript);
+        if (command) {
+          recoveryAttemptsRef.current = 0;
+          stopRecognitionRef.current();
+          finalizeCommand(command);
+        } else {
+          awaitingCommandRef.current = true;
+          stopRecognitionRef.current();
+          if (autoSpeakRef.current && !isMutedRef.current) {
+            void speakRef.current('Yes?', true).catch(() => undefined);
+          } else {
+            const ended = recognitionEndPromiseRef.current;
+            void ended?.then(() => {
+              if (!awaitingCommandRef.current) return;
+              awaitingCommandRef.current = false;
+              startCommandCaptureRef.current();
+            });
+          }
+        }
       };
 
       recognition.onerror = (event: SpeechRecognitionErrorEvent) => {
@@ -321,19 +452,27 @@ export function useVoiceState({ onCommand, onAudioElement }: UseVoiceStateOption
         if (error === 'not-allowed' || error === 'service-not-allowed') {
           shouldListenRef.current = false;
           wakePausedRef.current = false;
+          commandCaptureRef.current = false;
           intentionalStopRef.current = true;
+          clearCommandTimers();
           setVoiceError('Microphone permission was denied. Allow microphone access in browser settings, then try again.');
           setStatus('ERROR');
           return;
         }
-        if (error === 'no-speech' || error === 'aborted') return;
         if (error === 'audio-capture') {
           shouldListenRef.current = false;
+          wakePausedRef.current = false;
+          commandCaptureRef.current = false;
+          intentionalStopRef.current = true;
+          clearCommandTimers();
           setVoiceError('No microphone was found. Connect a microphone and try again.');
-        } else {
-          setVoiceError(`Voice input failed: ${error}.`);
+          setStatus('ERROR');
+          return;
         }
-        setStatus('ERROR');
+        if (error !== 'no-speech' && error !== 'aborted') {
+          setVoiceError(`Voice input failed: ${error}.`);
+          setStatus('ERROR');
+        }
       };
 
       recognition.onend = () => {
@@ -341,8 +480,27 @@ export function useVoiceState({ onCommand, onAudioElement }: UseVoiceStateOption
         recognitionActiveRef.current = false;
         recognitionStartingRef.current = false;
         recognitionRef.current = null;
-        if (shouldListenRef.current && !wakePausedRef.current) {
-          if (currentModeRef.current === 'wake-word' && !intentionalStopRef.current &&
+        clearCommandTimers();
+        resolveRecognitionEndRef.current?.();
+        resolveRecognitionEndRef.current = null;
+
+        if (commandCaptureRef.current) {
+          const command = getCommandTranscript();
+          if (command) {
+            finalizeCommand(command);
+          } else {
+            commandCaptureRef.current = false;
+            if (currentModeRef.current === 'wake-word' && shouldListenRef.current && !speakingRef.current) {
+              wakePausedRef.current = false;
+            } else {
+              shouldListenRef.current = false;
+              setStatus((prev) => (prev === 'LISTENING' ? 'IDLE' : prev));
+            }
+          }
+        }
+
+        if (shouldListenRef.current && !wakePausedRef.current && !speakingRef.current) {
+          if (!isCommandCaptureSession && currentModeRef.current === 'wake-word' && !intentionalStopRef.current &&
             processedGenerationRef.current !== generation) {
             const now = Date.now();
             if (now - recoveryWindowStartRef.current > 60000) {
@@ -357,7 +515,12 @@ export function useVoiceState({ onCommand, onAudioElement }: UseVoiceStateOption
               return;
             }
           }
-          restartTimerRef.current = window.setTimeout(() => startRecognitionRef.current(), 250);
+          if (restartTimerRef.current === null) {
+            restartTimerRef.current = window.setTimeout(() => {
+              restartTimerRef.current = null;
+              startRecognitionRef.current();
+            }, 250);
+          }
         } else if (!shouldListenRef.current) {
           setStatus((prev) => (prev === 'LISTENING' ? 'IDLE' : prev));
         }
@@ -365,19 +528,23 @@ export function useVoiceState({ onCommand, onAudioElement }: UseVoiceStateOption
 
       recognition.start();
     } catch (error) {
+      clearCommandTimers();
       recognitionStartingRef.current = false;
       recognitionActiveRef.current = false;
       recognitionRef.current = null;
+      resolveRecognitionEndRef.current?.();
+      resolveRecognitionEndRef.current = null;
       const message = error instanceof Error ? error.message : 'unavailable';
       setStatus('ERROR');
       setVoiceError(`Unable to start voice recognition: ${message}.`);
     }
-  }, []);
+  }, [clearCommandTimers, finalizeCommand, getCommandTranscript]);
 
   startRecognitionRef.current = startRecognition;
 
   const startListening = useCallback((modeOverride?: VoiceInputMode) => {
     if (status === 'THINKING' || status === 'SPEAKING' || status === 'COMMAND' || status === 'WAKE_DETECTED') return;
+    if (recognitionActiveRef.current || recognitionStartingRef.current) return;
     if (!voiceEnabledRef.current) {
       setVoiceError('Voice input is disabled in Settings.');
       setStatus('ERROR');
@@ -391,8 +558,12 @@ export function useVoiceState({ onCommand, onAudioElement }: UseVoiceStateOption
     }
 
     currentModeRef.current = modeOverride || selectedModeRef.current;
+    commandCaptureRef.current = currentModeRef.current === 'push-to-talk';
+    commandFinalizedRef.current = false;
+    commandHasSpeechRef.current = false;
 
     shouldListenRef.current = true;
+    wakePausedRef.current = false;
     intentionalStopRef.current = false;
     recoveryAttemptsRef.current = 0;
     recoveryWindowStartRef.current = Date.now();
@@ -404,26 +575,20 @@ export function useVoiceState({ onCommand, onAudioElement }: UseVoiceStateOption
     shouldListenRef.current = false;
     wakePausedRef.current = false;
     intentionalStopRef.current = true;
+    awaitingCommandRef.current = false;
     if (restartTimerRef.current !== null) {
       window.clearTimeout(restartTimerRef.current);
       restartTimerRef.current = null;
     }
-    if (recognitionRef.current) {
-      try {
-        recognitionRef.current.stop();
-      } catch {
-        try {
-          recognitionRef.current.abort();
-        } catch {
-          setVoiceError('Voice recognition could not be stopped cleanly.');
-        }
-      }
-    }
+    clearCommandTimers();
+    stopRecognitionRef.current();
     setStatus('IDLE');
-  }, []);
+  }, [clearCommandTimers]);
 
   useEffect(() => {
     if (!voiceEnabled) {
+      commandCaptureRef.current = false;
+      awaitingCommandRef.current = false;
       stopListening();
       stopSpeaking();
     }
@@ -451,9 +616,7 @@ export function useVoiceState({ onCommand, onAudioElement }: UseVoiceStateOption
         if (settled) return;
         settled = true;
         activeSpeechCancelRef.current = null;
-        if (generation === speechGenerationRef.current) {
-          setStatus(error ? 'ERROR' : 'IDLE');
-        }
+        if (error && generation === speechGenerationRef.current) setStatus('ERROR');
         if (error) reject(error);
         else resolve();
       };
@@ -476,7 +639,14 @@ export function useVoiceState({ onCommand, onAudioElement }: UseVoiceStateOption
   }, []);
 
   const resumeWakeListening = useCallback(() => {
-    if (shouldListenRef.current && voiceEnabledRef.current && wakePausedRef.current && currentModeRef.current === 'wake-word') {
+    if (currentModeRef.current === 'wake-word' && selectedModeRef.current !== 'wake-word') {
+      shouldListenRef.current = false;
+      wakePausedRef.current = false;
+      currentModeRef.current = selectedModeRef.current;
+      return;
+    }
+    if (!speakingRef.current && shouldListenRef.current && voiceEnabledRef.current &&
+      wakePausedRef.current && currentModeRef.current === 'wake-word') {
       wakePausedRef.current = false;
       startRecognition();
     }
@@ -493,10 +663,14 @@ export function useVoiceState({ onCommand, onAudioElement }: UseVoiceStateOption
     if (!cleanText) return Promise.resolve();
 
     const generation = speechGenerationRef.current;
+    pendingSpeechCountRef.current += 1;
     const task = speechQueueRef.current.catch(() => undefined).then(async () => {
-      if (generation !== speechGenerationRef.current) return;
+      if (generation !== speechGenerationRef.current) {
+        return;
+      }
 
       setLastSpokenText(cleanText);
+      speakingRef.current = true;
       setStatus('SPEAKING');
       if (recognitionActiveRef.current || recognitionStartingRef.current) {
         if (currentModeRef.current === 'wake-word' && shouldListenRef.current) {
@@ -505,17 +679,11 @@ export function useVoiceState({ onCommand, onAudioElement }: UseVoiceStateOption
           shouldListenRef.current = false;
         }
         intentionalStopRef.current = true;
-        try {
-          recognitionRef.current?.stop();
-        } catch {
-          try {
-            recognitionRef.current?.abort();
-          } catch {
-            setVoiceError('Voice recognition could not be stopped cleanly.');
-          }
-        }
+        stopRecognitionRef.current(true);
+        await recognitionEndPromiseRef.current;
       }
 
+      if (generation !== speechGenerationRef.current) return;
       const controller = new AbortController();
       const timeoutId = window.setTimeout(() => controller.abort(), 15000);
       activeSpeechAbortRef.current = controller;
@@ -532,8 +700,8 @@ export function useVoiceState({ onCommand, onAudioElement }: UseVoiceStateOption
           const blob = await response.blob();
           if (generation !== speechGenerationRef.current) return;
           const blobUrl = URL.createObjectURL(blob);
-          const audio = new Audio(blobUrl);
           activeBlobUrlRef.current = blobUrl;
+          const audio = new Audio(blobUrl);
           activeAudioRef.current = audio;
           onAudioElementRef.current?.(audio);
 
@@ -566,10 +734,15 @@ export function useVoiceState({ onCommand, onAudioElement }: UseVoiceStateOption
               audio.pause();
               finish(false);
             };
-            audio.play().catch(() => {
+            try {
+              audio.play().catch(() => {
+                audio.pause();
+                finish(false);
+              });
+            } catch {
               audio.pause();
               finish(false);
-            });
+            }
           });
 
           if (!played && generation === speechGenerationRef.current) {
@@ -580,14 +753,31 @@ export function useVoiceState({ onCommand, onAudioElement }: UseVoiceStateOption
         }
       } catch {
         if (generation !== speechGenerationRef.current) return;
+        if (activeAudioRef.current) {
+          activeAudioRef.current.pause();
+          activeAudioRef.current = null;
+        }
+        if (activeBlobUrlRef.current) {
+          URL.revokeObjectURL(activeBlobUrlRef.current);
+          activeBlobUrlRef.current = null;
+        }
         await speakFallback(cleanText, generation);
       } finally {
         window.clearTimeout(timeoutId);
         if (activeSpeechAbortRef.current === controller) activeSpeechAbortRef.current = null;
         if (generation === speechGenerationRef.current) {
           activeSpeechCancelRef.current = null;
-          setStatus('IDLE');
-          resumeWakeListening();
+          pendingSpeechCountRef.current = Math.max(0, pendingSpeechCountRef.current - 1);
+          if (pendingSpeechCountRef.current === 0) {
+            speakingRef.current = false;
+            if (awaitingCommandRef.current) {
+              awaitingCommandRef.current = false;
+              startCommandCaptureRef.current();
+            } else {
+              setStatus('IDLE');
+              resumeWakeListening();
+            }
+          }
         }
       }
     }).catch((error: unknown) => {
@@ -595,7 +785,15 @@ export function useVoiceState({ onCommand, onAudioElement }: UseVoiceStateOption
         const message = error instanceof Error ? error.message : 'Speech playback failed.';
         setVoiceError(message);
         setStatus('ERROR');
-        resumeWakeListening();
+        if (pendingSpeechCountRef.current === 0) {
+          speakingRef.current = false;
+          if (awaitingCommandRef.current) {
+            awaitingCommandRef.current = false;
+            startCommandCaptureRef.current();
+          } else {
+            resumeWakeListening();
+          }
+        }
       }
     });
 
